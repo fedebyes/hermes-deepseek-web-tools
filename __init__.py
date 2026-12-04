@@ -12,12 +12,14 @@ from __future__ import annotations
 import logging
 
 from . import client
-from .schema import WEB_RESEARCH_SCHEMA
+from .schema import OCR_SCHEMA, WEB_RESEARCH_SCHEMA
 
 logger = logging.getLogger(__name__)
 
 TOOL_NAME = "web_research"
 TOOLSET = "web"
+OCR_TOOL_NAME = "ocr_document"
+OCR_TOOLSET = "vision"     # the OCR is a vision surface, not a web one
 
 
 def _cfg(ctx, key: str, default):
@@ -83,3 +85,32 @@ def register(ctx) -> None:
     )
     logger.debug("deepseek-web-tools: registered %s (model=%s thinking=%s read_url=%s)",
                  TOOL_NAME, model, thinking_default, with_read_url)
+
+    # ── OCR: a second, independent tool. Same key, different endpoint and billing unit. ──
+    ocr_purpose = _cfg(ctx, "ocr_purpose", client.OCR_TEXT)
+    if ocr_purpose not in client.OCR_PURPOSES:
+        ocr_purpose = client.OCR_TEXT
+    ocr_timeout = client.clamp_ocr_timeout(_cfg(ctx, "ocr_timeout_s", client.OCR_TIMEOUT_S))
+
+    def handle_ocr(args: dict, **_kwargs) -> str:
+        """Run one OCR call. Returns a string; never raises into the agent loop."""
+        try:
+            return client.run_ocr(args if isinstance(args, dict) else {},
+                                  purpose=ocr_purpose, timeout=ocr_timeout)
+        except Exception as exc:  # defensive: run_ocr already swallows its own failures
+            logger.debug("ocr_document handler failed: %s", exc)
+            return f"ocr_document failed: {type(exc).__name__}: {exc}"
+
+    ctx.register_tool(
+        name=OCR_TOOL_NAME,
+        toolset=OCR_TOOLSET,
+        schema=OCR_SCHEMA,
+        handler=handle_ocr,
+        check_fn=client.key_available,
+        requires_env=["DEEPSEEK_API_KEY"],
+        emoji="📄",
+        description=("Read the text out of a PDF, Word, PowerPoint or image file with DeepSeek's "
+                     "OCR, page by page, with optional bounding boxes."),
+    )
+    logger.debug("deepseek-web-tools: registered %s (purpose=%s timeout=%ss)",
+                 OCR_TOOL_NAME, ocr_purpose, ocr_timeout)

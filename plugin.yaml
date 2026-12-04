@@ -1,13 +1,14 @@
 name: deepseek-web-tools
-version: "1.0.6"
+version: "1.1.0"
 manifest_version: 2
-description: "DeepSeek's server-side web tools as one tool: web_research answers a question from the live web with structured citations in a single call, and can carry local documents (PDF/Office/image, as `files`) for the question to be asked over. thinking is opt-in (the server default bills up to ~20 searches) and page text never comes back - use web_extract for content."
+description: "DeepSeek's server-side tools as two Hermes tools. web_research answers a question from the live web with structured citations in a single call, and can carry local documents (PDF/Office/image, as `files`) for the question to be asked over; thinking is opt-in (the server default bills up to ~20 searches) and page text never comes back - use web_extract for content. ocr_document transcribes one local PDF/Word/PowerPoint/image through DeepSeek's OCR endpoint, page by page, with optional bounding boxes; billed per page, not per token."
 author: Fedebyes
 license: MIT
 homepage: https://github.com/fedebyes/hermes-deepseek-web-tools
 requires_hermes: ">=0.22.2"  # register_tool kwargs + get_config confirmed on 0.22.2 and 0.23.1
 provides_tools:
   - web_research
+  - ocr_document
 optional_env:
   - name: DEEPSEEK_BASE_URL
     description: "Test seam only: the exact origin https://api.deepseek.com or a loopback host; anything else is refused and the default endpoint used."
@@ -33,3 +34,11 @@ config_schema:
     type: int
     default: 90
     description: "Per-socket HTTP timeout in seconds, clamped to 5..120. Not a hard wall-clock bound: a server trickling the body can exceed it, and the real ceiling is the agent's tool deadline (420 s), which the plugin does not own."
+  ocr_purpose:
+    type: str
+    default: text_recognition
+    description: "Default OCR mode. text_recognition returns clean text per page and extracts Word/PowerPoint text directly when the file has no images; rich_layout_recognition recognises every file page by page and keeps <|ref|>/<|box|> tokens, so the caller can locate text and crop figures."
+  ocr_timeout_s:
+    type: int
+    default: 180
+    description: "OCR timeout in seconds, clamped to 5..240. The vendor's own ceiling is 180 s from the start of the upload, and the whole call must stay under the agent's 420 s tool deadline."
