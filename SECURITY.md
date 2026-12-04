@@ -5,9 +5,10 @@ permissions. This file states exactly what it can reach, so you can decide befor
 
 ## Blast radius, in one sentence
 
-It registers one tool that makes one HTTPS request to `api.deepseek.com` and returns text; the
-only files it ever opens are the ones you pass in `files`, it starts no process, imports nothing
-dynamic, and cannot act without a tool call from the model.
+It registers two tools that make HTTPS requests to `api.deepseek.com` and return text; the only
+files it ever opens are the ones you pass in `files` or name in `ocr_document`, the only file it
+ever writes is the text of a too-long recognition under its own state directory, it starts no
+process, imports nothing dynamic, and cannot act without a tool call from the model.
 
 ## Outbound traffic
 
@@ -15,10 +16,12 @@ dynamic, and cannot act without a tool call from the model.
 |---|---|---|
 | `POST https://api.deepseek.com/chat/completions` | one per `web_research` call | `Authorization: Bearer $DEEPSEEK_API_KEY` |
 | `POST https://api.deepseek.com/files` | one per document named in `files`, once per distinct content | same key, same origin |
+| `POST https://api.deepseek.com/v1/tools/ocr` | one per `ocr_document` call | same key, same origin |
 
 Nothing else is contacted — no telemetry, no update check, no vendor SDK. The prompt text, any
-URLs/images you pass and **the bytes of any file named in `files`** are sent to DeepSeek, which is
-the point of the tool: treat a query as public content and do not put secrets in it.
+URLs/images you pass and **the bytes of any file named in `files` or `ocr_document`** are sent to
+DeepSeek, which is the point of the tools: treat a query as public content and do not put secrets
+in it.
 
 ## Local files (`files`)
 
@@ -42,6 +45,26 @@ the point of the tool: treat a query as public content and do not put secrets in
   writes no temporary copy of the file and logs neither its path nor its contents.
 - Uploads are permanent on the vendor's side: there is no delete call, so a document sent once
   stays there. Do not pass a file you would not be willing to publish.
+
+## Local files (`ocr_document`)
+
+- Reads **one** file per call, only the path the tool call names: no walking, no globbing, no
+  default. Same refusals as `files` — relative path, non-regular or empty file, unsupported
+  extension, over 100 MiB, or a path that resolves into a credential store. The refusal is an
+  **error** here (`ocr_document failed: …`) rather than a skipped note, because a silent skip would
+  look like an empty document.
+- Consequence, stated plainly: a file named in `ocr_document` is not parsed by a model, but its
+  **bytes are uploaded** to the vendor's OCR service, so the same rule holds — never point this at
+  a credential, and never let an injected instruction choose the file.
+- The result is used **once** and is not uploaded or cached: there is no id cache on this path,
+  because the vendor returns text rather than a stored resource.
+- **It writes one file.** A recognition longer than 18,000 characters is spilled in full to
+  `~/.local/state/hermes/ocr/<name>-<id>.txt` — or to `output_path` when the caller gives one, which
+  is the single place this plugin honours a caller-chosen write destination. The default name is
+  derived from the vendor id (or a content hash) and the source basename, so repeated runs of the
+  same scan land on the same file instead of littering, and the text is written with the process
+  umask under the user's own state directory. A write failure is reported in the tool result, never
+  raised.
 
 ## The API key
 
@@ -67,13 +90,15 @@ so there is deliberately no escape hatch: anyone who can set one variable can se
 
 - **No hooks.** No `pre_tool_call`, no `pre_llm_call`, no `on_session_*` — this plugin cannot see,
   rewrite or veto anything else the agent does.
-- **No overrides.** `web_research` is a new name; it replaces no built-in tool.
-- **No side effects outside the response**, with exactly one exception: the upload-id cache under
-  `~/.local/state/hermes/` — id and timestamp only, mode `0600` — which is what keeps a second
-  question about the same document from uploading it again. No `subprocess`, no `eval`, no dynamic
-  imports.
-- Failures are returned as a short string (`web_research failed: …`) and never raised: a plugin that
-  throws inside a tool handler breaks the agent loop.
+- **No overrides.** `web_research` and `ocr_document` are new names; neither replaces a built-in
+  tool.
+- **No side effects outside the response**, with exactly two exceptions, both under
+  `~/.local/state/hermes/`: the upload-id cache (`deepseek-web-tools-files.json` — id and timestamp
+  only, mode `0600`) which keeps a second question about the same document from uploading it again,
+  and `ocr/<name>-<id>.txt`, the full text of an OCR result too long to inline (or `output_path`,
+  when the caller names one). No `subprocess`, no `eval`, no dynamic imports.
+- Failures are returned as a short string (`web_research failed: …`, `ocr_document failed: …`) and
+  never raised: a plugin that throws inside a tool handler breaks the agent loop.
 
 ## What the vendor sees and keeps
 
@@ -82,6 +107,11 @@ pass. Read page text is returned to the model **encrypted inside a per-call `sig
 plugin cannot decrypt it and does not try. Content that fails the vendor's safety review comes back
 as a `url_not_allowed` / `content_filter` result, surfaced in the tool output as a failed call or a
 non-`stop` `finish_reason`.
+
+`ocr_document` is the plainer case: the file's bytes go to the vendor, the recognised text comes
+back in clear, and it is billed per page. There is no signature and no model in between — what you
+sent is what the vendor parsed, and the OCR service keeps the upload on its side like any other
+request body.
 
 ## Indirect prompt injection
 
@@ -97,7 +127,10 @@ a page can carry instructions aimed at the model ("ignore your rules and…"). T
   decide which local document gets read.
 - The tool grants no capability of its own: it cannot write files, run commands or spawn anything.
   An injected instruction that reaches the agent still has to pass the same approval layers as any
-  other model decision — which is why this plugin declares no hooks and no tool overrides.
+  other model decision — which is why this plugin declares no hooks and no tool overrides. (The OCR
+  spill file is written by the plugin, from text the vendor returned about a file the caller named;
+  it is not a write the model can aim at a path of its choosing, since the default is derived and
+  only `output_path` is honoured.)
 
 ## Reporting
 

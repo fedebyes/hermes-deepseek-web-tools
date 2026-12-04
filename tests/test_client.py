@@ -872,7 +872,7 @@ class RegisterTests(unittest.TestCase):
 
         return Ctx()
 
-    def test_asks_only_legal_settings_keys_and_registers_one_tool(self):
+    def test_asks_only_legal_settings_keys_and_registers_both_tools(self):
         asked: list = []
         tools: list = []
         self.plugin.register(self._ctx(tools, asked))
@@ -880,28 +880,163 @@ class RegisterTests(unittest.TestCase):
         self.assertTrue(asked)
         roots = {key.split(".")[0] for key in asked}
         self.assertFalse(roots & self.RESERVED, f"reserved settings root in {sorted(roots)}")
-        self.assertEqual(len(tools), 1)
-        self.assertEqual(tools[0]["name"], "web_research")
-        self.assertEqual(tools[0]["toolset"], "web")
-        self.assertTrue(callable(tools[0]["handler"]))
-        self.assertTrue(callable(tools[0]["check_fn"]))
+        self.assertEqual([tool["name"] for tool in tools], ["web_research", "ocr_document"])
+        self.assertEqual([tool["toolset"] for tool in tools], ["web", "vision"])
+        for tool in tools:
+            self.assertTrue(callable(tool["handler"]))
+            self.assertTrue(callable(tool["check_fn"]))
 
-    def test_a_rejected_settings_read_does_not_take_the_tool_down(self):
+    def test_a_rejected_settings_read_does_not_take_the_tools_down(self):
         tools: list = []
         self.plugin.register(self._ctx(tools, [], raise_on_config=True))   # must not raise
-        self.assertEqual(len(tools), 1)
+        self.assertEqual(len(tools), 2)
 
-    def test_the_handler_returns_a_string_when_no_key_is_available(self):
+    def test_the_handlers_return_a_string_when_no_key_is_available(self):
         tools: list = []
         self.plugin.register(self._ctx(tools, []))
         previous = os.environ.pop("DEEPSEEK_API_KEY", None)
         try:
-            out = tools[0]["handler"]({"query": "q"})
+            web = tools[0]["handler"]({"query": "q"})
+            ocr = tools[1]["handler"]({"file": "/tmp/x.png"})
         finally:
             if previous is not None:
                 os.environ["DEEPSEEK_API_KEY"] = previous
-        self.assertIsInstance(out, str)
-        self.assertTrue(out.startswith("web_research failed:"), out)
+        self.assertIsInstance(web, str)
+        self.assertTrue(web.startswith("web_research failed:"), web)
+        self.assertIsInstance(ocr, str)
+        self.assertTrue(ocr.startswith("ocr_document failed:"), ocr)
+
+
+class OcrTests(unittest.TestCase):
+    """POST /v1/tools/ocr: multipart shape, error mapping, rendering and the spill file."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.png = Path(self.tmp.name) / "scan one.png"
+        self.png.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 128)
+
+    @staticmethod
+    def _ocr_body(pages=(("BANANA-42", "stop"),), purpose="text_recognition"):
+        return {
+            "id": "ocr-9b2f4c1e-7d",
+            "object": "ocr.result",
+            "created": 1,
+            "purpose": purpose,
+            "page_count": len(pages),
+            "pages": [{"index": index, "text": text, "finish_reason": finish}
+                      for index, (text, finish) in enumerate(pages)],
+            "usage": {"input_tokens": 10, "output_tokens": 2, "total_tokens": 12},
+        }
+
+    def test_posts_multipart_to_the_ocr_endpoint_with_purpose_before_file(self):
+        opener = _opener(self._ocr_body())
+        client.ocr(str(self.png), key=KEY, opener=opener)
+
+        request = opener.seen[0]
+        self.assertTrue(request.full_url.endswith("/v1/tools/ocr"), request.full_url)
+        self.assertTrue(request.get_header("Content-type", "").startswith(
+            "multipart/form-data; boundary="))
+        body = request.data
+        self.assertIn(b'name="purpose"', body)
+        self.assertIn(b'name="file"; filename="scan_one.png"', body)
+        self.assertLess(body.index(b'name="purpose"'), body.index(b'name="file"'))
+        self.assertIn(b"text_recognition", body)
+        self.assertEqual(request.get_header("Authorization"), f"Bearer {KEY}")
+
+    def test_layout_purpose_reaches_the_wire(self):
+        opener = _opener(self._ocr_body(purpose="rich_layout_recognition"))
+        client.ocr(str(self.png), purpose=client.OCR_LAYOUT, key=KEY, opener=opener)
+        self.assertIn(b"rich_layout_recognition", opener.seen[0].data)
+
+    def test_leading_newlines_before_the_json_are_tolerated(self):
+        raw = b"\n\n" + json.dumps(self._ocr_body()).encode("utf-8")
+
+        class _Resp:
+            def read(self) -> bytes:
+                return raw
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        result = client.ocr(str(self.png), key=KEY, opener=lambda *a, **k: _Resp())
+        self.assertEqual(result["pages"][0]["text"], "BANANA-42")
+        self.assertEqual(result["page_count"], 1)
+
+    def test_a_413_names_the_vendor_size_limit(self):
+        with self.assertRaises(client.WebToolsError) as raised:
+            client.ocr(str(self.png), key=KEY, opener=_opener(413), sleep=lambda _s: None)
+        self.assertIn("100 MiB", str(raised.exception))
+
+    def test_a_500_is_retried_then_succeeds(self):
+        opener = _opener(500, self._ocr_body())
+        result = client.ocr(str(self.png), key=KEY, opener=opener, sleep=lambda _s: None)
+        self.assertEqual(result["pages"][0]["text"], "BANANA-42")
+        self.assertEqual(len(opener.seen), 2)
+
+    def test_unsupported_type_is_refused_before_any_call(self):
+        notes = Path(self.tmp.name) / "notes.txt"
+        notes.write_text("x")
+        opener = _opener()
+        with self.assertRaises(client.WebToolsError) as raised:
+            client.ocr(str(notes), key=KEY, opener=opener)
+        self.assertIn("unsupported type", str(raised.exception))
+        self.assertEqual(opener.seen, [])
+
+    def test_a_credential_path_is_refused_before_any_call(self):
+        opener = _opener()
+        with self.assertRaises(client.WebToolsError) as raised:
+            client.ocr("/home/x/.local/secrets/key.png", key=KEY, opener=opener)
+        self.assertIn("credentials", str(raised.exception))
+        self.assertEqual(opener.seen, [])
+
+    def test_the_size_limit_is_enforced_before_any_call(self):
+        opener = _opener()
+        with self.assertRaises(client.WebToolsError) as raised:
+            client.ocr(str(self.png), key=KEY, opener=opener, max_bytes=16)
+        self.assertIn("over the 16 byte limit", str(raised.exception))
+        self.assertEqual(opener.seen, [])
+
+    def test_render_headers_pages_and_flags_a_truncated_page(self):
+        result = {"pages": [{"index": 0, "text": "uno", "finish_reason": "stop"},
+                            {"index": 1, "text": "due", "finish_reason": "length"}]}
+        inline, full = client.render_ocr(result)
+        self.assertIn("--- page 1 ---\nuno", inline)
+        self.assertIn("--- page 2 ---\ndue", inline)
+        self.assertIn("page 2 truncated by the vendor (length)", inline)
+        self.assertEqual(inline, full)
+
+    def test_a_long_recognition_is_written_to_the_given_path(self):
+        long_body = self._ocr_body(pages=[("x" * 500, "stop")] * 40)   # ~20k characters
+        original = client.ocr
+        client.ocr = lambda path, **kwargs: {
+            "id": "ocr-abc", "purpose": "text_recognition", "page_count": 40,
+            "pages": [{"index": i, "text": "x" * 500, "finish_reason": "stop"} for i in range(40)],
+            "usage": {}, "source": str(self.png),
+        }
+        self.addCleanup(setattr, client, "ocr", original)
+        target = Path(self.tmp.name) / "out" / "full.txt"
+
+        out = client.run_ocr({"file": str(self.png), "output_path": str(target)})
+        self.assertIn("OCR · scan one.png · 40 pages", out)
+        self.assertIn(f"[full text: {target}", out)
+        self.assertLessEqual(len(out), client.OCR_TEXT_LIMIT + 500)
+        written = target.read_text()
+        self.assertGreater(len(written), client.OCR_TEXT_LIMIT)
+        self.assertIn("--- page 40 ---", written)
+
+    def test_an_unknown_purpose_is_rejected_without_a_call(self):
+        original = client.ocr
+        client.ocr = lambda path, **kwargs: self.fail("ocr() must not be called")
+        self.addCleanup(setattr, client, "ocr", original)
+        out = client.run_ocr({"file": str(self.png), "purpose": "handwriting"})
+        self.assertIn("unknown purpose", out)
+
+    def test_the_handler_needs_a_file(self):
+        self.assertIn("needs `file`", client.run_ocr({}))
 
 
 if __name__ == "__main__":

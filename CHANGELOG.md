@@ -1,5 +1,27 @@
 # Changelog
 
+## 1.1.0
+
+- **New tool: `ocr_document`.** DeepSeek's OCR endpoint (`POST /v1/tools/ocr`) exposed as a second
+  tool: one local PDF, Word (DOC/DOCX), PowerPoint (PPT/PPTX) or image (PNG/JPEG/WebP/GIF/BMP/TIFF)
+  in, the recognised text page by page out — no model on the path, so it is transcription rather
+  than comprehension, and it is billed per page ($0.225 per 1,000) instead of per token.
+- `purpose`: `text_recognition` (default, clean text per page; Word/PowerPoint without images is
+  extracted directly) or `rich_layout_recognition` (every page recognised, keeps
+  `<|ref|>`/`<|box|>` tokens with boxes normalised 0-1000, for locating text and cropping figures).
+- The file is validated before it is uploaded: absolute path, regular non-empty file, supported
+  extension, ≤100 MiB, and the same credential-path guard as `files` — on the *resolved* target, so
+  a symlink into `~/.local/secrets` is refused. Here a refusal is an error, never a silent skip.
+- Limits are the vendor's, checked locally where possible (100 MiB, 1,000 pages), and mapped to
+  readable errors including 408 (slow upload) and 429 (15 recognitions in progress).
+- A recognition longer than 18,000 characters is written in full to
+  `~/.local/state/hermes/ocr/<name>-<id>.txt` (or `output_path`) and only its head is inlined, since
+  a 300-page scan cannot travel through a tool result.
+- Two new settings: `ocr_purpose` and `ocr_timeout_s` (clamped to 5..240 s, under the agent's 420 s
+  tool deadline).
+- The tool hides itself when `DEEPSEEK_API_KEY` is unavailable, like `web_research`, and never
+  raises into the agent loop: every failure is a `ocr_document failed: …` string.
+
 ## 1.0.6
 
 - `requires_hermes` corrected to `>=0.22.2`. 1.0.5 declared `>=0.23.0` on the assumption that the

@@ -75,3 +75,39 @@ WEB_RESEARCH_SCHEMA = _schema(
     },
     required=["query"],
 )
+
+
+OCR_SCHEMA = _schema(
+    "ocr_document",
+    "Recognise the text in one local file with DeepSeek's OCR endpoint and return it page by "
+    "page - PDF, Word (DOC/DOCX), PowerPoint (PPT/PPTX) or an image (PNG, JPEG, WebP, GIF, BMP, "
+    "TIFF). This is transcription, not comprehension: no model reads the result, so it is the "
+    "right tool for a scan, a receipt, a form, a book page, in any language - including Italian, "
+    "which the local tesseract install cannot read (only eng/osd are installed there). Use "
+    "web_research with files=[...] instead when a question about the document must be answered. "
+    "purpose='text' (default) returns clean text; purpose='layout' returns every page with "
+    "<|ref|>label<|/ref|><|box|>[[x1,y1,x2,y2]]<|/box|> tokens, boxes normalised 0-1000, for "
+    "locating text or cropping figures. Billed per page ($0.225 per 1,000 pages), max 100 MiB "
+    "and 1,000 pages per file, one file per call; a long result is written to a file and only "
+    "its head is inlined.",
+    {
+        "file": {
+            "type": "string",
+            "description": "Absolute path of the one file to recognise. Its bytes are uploaded to "
+                           "DeepSeek: never point this at a credential.",
+        },
+        "purpose": {
+            "type": "string",
+            "enum": ["text", "layout"],
+            "description": "'text' (default) - clean text per page. 'layout' - page-by-page "
+                           "output with reference and bounding-box tokens.",
+        },
+        "output_path": {
+            "type": "string",
+            "description": "Optional absolute path where the full text is written when the "
+                           "recognition is too long to inline. Defaults to a file under "
+                           "~/.local/state/hermes/ocr/.",
+        },
+    },
+    required=["file"],
+)

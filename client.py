@@ -769,3 +769,245 @@ def run(args: dict[str, Any], *, thinking_default: bool = False,
     if file_notes:
         text += f"\n\n({'; '.join(file_notes)}.)"
     return text
+
+
+# ─── OCR (POST /v1/tools/ocr) ────────────────────────────────────────────────
+#
+# A different route from web_research's ``files``: there the document is parsed into a chat
+# context so a model can answer *about* it, here the vendor returns the recognised text page by
+# page and it never reaches a model. That is what makes it an OCR - raw output, locatable
+# blocks, billed per page instead of per token.
+
+OCR_PATH = "/v1/tools/ocr"
+OCR_TEXT = "text_recognition"              # text only; Word/PowerPoint without images is extracted
+OCR_LAYOUT = "rich_layout_recognition"     # every file recognised page by page, with boxes
+OCR_PURPOSES = (OCR_TEXT, OCR_LAYOUT)
+OCR_TIMEOUT_S = 180        # the vendor's own ceiling: 180 s from the start of the upload
+OCR_MAX_TIMEOUT_S = 240    # still under the 420 s tool deadline
+OCR_MAX_BYTES = 100 * 1024 * 1024          # the vendor answers 413 above 100 MiB
+OCR_MAX_PAGES = 1000
+OCR_TEXT_LIMIT = 18000     # characters inlined before the full text moves to a file
+# The vendor detects the format from the bytes; the extension only supplies the multipart
+# Content-Type, so legacy and OOXML Office formats belong here next to the images.
+_OCR_MIME: dict[str, str] = {
+    ".pdf": "application/pdf",
+    ".doc": "application/msword",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".ppt": "application/vnd.ms-powerpoint",
+    ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".bmp": "image/bmp",
+    ".tif": "image/tiff",
+    ".tiff": "image/tiff",
+}
+# OCR failure modes are not the chat ones: a 408 here means a slow upload, not a slow model.
+_OCR_ERROR_HINTS: dict[int, str] = {
+    400: "invalid form or purpose, or the file could not be processed",
+    401: "DeepSeek API key missing or invalid",
+    402: "DeepSeek account balance too low",
+    408: "the upload was too slow - it must finish in 120 s with no pause over 30 s",
+    413: "file too large - this endpoint accepts up to 100 MiB",
+    429: "rate limited - at most 15 recognitions in progress per account",
+}
+
+
+def clamp_ocr_timeout(value: Any, default: int = OCR_TIMEOUT_S) -> int:
+    """Bound the OCR timeout at the vendor's 180 s ceiling, raised slightly for the reply."""
+    try:
+        seconds = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(MIN_TIMEOUT_S, min(seconds, OCR_MAX_TIMEOUT_S))
+
+
+def _ocr_source(path: str, *, max_bytes: int = OCR_MAX_BYTES) -> tuple[str, str, str, bytes]:
+    """Validate one local file and return ``(target, basename, mime, data)``.
+
+    Same guard as the Files API path, and for the same reason: the bytes leave this machine for
+    a third party, so a credential path is refused on the *resolved* target (a symlink named
+    ``report.pdf`` pointing into ``~/.local/secrets`` would otherwise pass). Here a refusal is
+    an error rather than a silent skip - an OCR of nothing is worse than no OCR.
+    """
+    raw = str(path or "").strip()
+    if not raw:
+        raise WebToolsError("an absolute path to the file to recognise is required")
+    if not os.path.isabs(raw):
+        raise WebToolsError(f"{raw} is not an absolute path")
+    target = os.path.realpath(raw)
+    if _looks_like_credentials(raw) or _looks_like_credentials(target):
+        raise WebToolsError("credentials are never sent to a third party - refused")
+    suffix = os.path.splitext(target.lower())[1]
+    mime = _OCR_MIME.get(suffix)
+    if not mime:
+        allowed = ", ".join(sorted(_OCR_MIME))
+        raise WebToolsError(f"unsupported type {suffix or '(none)'} - allowed: {allowed}")
+    if not os.path.isfile(target):
+        raise WebToolsError(f"{raw} is not a regular file")
+    size = os.path.getsize(target)
+    if size == 0:
+        raise WebToolsError(f"{raw} is empty")
+    if size > max_bytes:
+        raise WebToolsError(f"{raw} is {size} bytes, over the {max_bytes} byte limit")
+    with open(target, "rb") as handle:
+        return target, os.path.basename(target), mime, handle.read()
+
+
+def ocr(
+    path: str,
+    *,
+    purpose: str = OCR_TEXT,
+    key: str | None = None,
+    base: str | None = None,
+    timeout: int = OCR_TIMEOUT_S,
+    max_bytes: int = OCR_MAX_BYTES,
+    opener: Callable[..., Any] = urllib.request.urlopen,
+    sleep: Callable[[float], None] = time.sleep,
+) -> dict[str, Any]:
+    """Recognise one file and return the vendor's page-by-page result (raises WebToolsError)."""
+    if purpose not in OCR_PURPOSES:
+        raise WebToolsError(f"unknown purpose {purpose!r} - use {OCR_TEXT} or {OCR_LAYOUT}")
+    resolved = key or resolve_api_key()
+    if not resolved:
+        raise WebToolsError("DEEPSEEK_API_KEY is not available - OCR needs the vendor's key")
+    target, filename, mime, data = _ocr_source(path, max_bytes=max_bytes)
+    body, content_type = _multipart(purpose, _safe_filename(filename,
+                                                           os.path.splitext(filename)[1]),
+                                    mime, data)
+    url = f"{(base or base_url()).rstrip('/')}{OCR_PATH}"
+    last_error = "no attempt made"
+
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        request = urllib.request.Request(
+            url,
+            data=body,
+            method="POST",
+            headers={"Content-Type": content_type, "Authorization": f"Bearer {resolved}"},
+        )
+        try:
+            with opener(request, timeout=timeout) as response:
+                raw = response.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as exc:
+            detail = _error_detail(exc)
+            if exc.code in RETRY_STATUS and attempt < MAX_ATTEMPTS:
+                sleep(min(2 ** (attempt - 1), 4))
+                last_error = f"HTTP {exc.code}"
+                continue
+            hint = _OCR_ERROR_HINTS.get(exc.code, "the recognition was refused")
+            reason = f"HTTP {exc.code} ({hint})"
+            raise WebToolsError(f"{reason}: {detail}" if detail else reason) from None
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            if attempt < MAX_ATTEMPTS:
+                sleep(min(2 ** (attempt - 1), 4))
+                last_error = f"network error: {exc}"
+                continue
+            raise WebToolsError(f"network error after {MAX_ATTEMPTS} attempts: {exc}") from None
+        # The service keeps the socket alive with newlines before the JSON body, so leading
+        # whitespace is normal and json.loads already tolerates it.
+        try:
+            payload = json.loads(raw or "{}")
+        except ValueError:
+            raise WebToolsError(f"unparseable response: {raw.strip()[:200]}") from None
+        if not isinstance(payload, dict):
+            raise WebToolsError("unparseable response: not a JSON object")
+        pages = payload.get("pages")
+        if not isinstance(pages, list) or not pages:
+            error = payload.get("error") or {}
+            detail = str(error.get("message") or "").strip() if isinstance(error, dict) else ""
+            raise WebToolsError(f"no pages recognised{': ' + detail if detail else ''}")
+        return {
+            "id": payload.get("id") or "",
+            "purpose": payload.get("purpose") or purpose,
+            "page_count": payload.get("page_count") or len(pages),
+            "pages": [{"index": (page or {}).get("index", position),
+                       "text": str((page or {}).get("text") or ""),
+                       "finish_reason": (page or {}).get("finish_reason")}
+                      for position, page in enumerate(pages)],
+            "usage": payload.get("usage") or {},
+            "source": target,
+        }
+
+    raise WebToolsError(f"request failed: {last_error}")
+
+
+def render_ocr(result: dict[str, Any], *, limit: int = OCR_TEXT_LIMIT) -> tuple[str, str]:
+    """``(inline_text, full_text)``: the head for the context, and everything recognised.
+
+    One page inlines its text alone; several pages get a header per page, because a page number
+    is the only handle a caller has on a 300-page scan.
+    """
+    pages = result.get("pages") or []
+    blocks: list[str] = []
+    for page in pages:
+        body = (page.get("text") or "").strip()
+        if page.get("finish_reason") and page["finish_reason"] != "stop":
+            body += (f"\n[page {int(page.get('index', 0)) + 1} truncated by the vendor "
+                     f"({page['finish_reason']})]")
+        blocks.append(body if len(pages) == 1
+                      else f"--- page {int(page.get('index', 0)) + 1} ---\n{body}")
+    full = "\n\n".join(blocks)
+    return full[:limit], full
+
+
+def _ocr_spill_path(result: dict[str, Any]) -> Path:
+    """Where a too-long recognition is written: our own state dir, never a user directory.
+
+    Keyed by the recognition id (or a content hash when the vendor sends none), so two runs of
+    the same scan land on the same file instead of littering, and nothing already on disk is
+    overwritten blindly - the name is derived, not chosen.
+    """
+    source = Path(str(result.get("source") or "scan"))
+    digest = re.sub(r"[^A-Za-z0-9]+", "", str(result.get("id") or ""))[-12:] or \
+        hashlib.sha1(str(source).encode("utf-8")).hexdigest()[:12]
+    return FILES_CACHE.parent / "ocr" / f"{_safe_filename(source.name, source.suffix)[:80]}-{digest}.txt"
+
+
+def run_ocr(args: dict[str, Any], *, purpose: str = OCR_TEXT, timeout: int = OCR_TIMEOUT_S,
+            output_path: str | None = None) -> str:
+    """Tool handler body for ``ocr_document``: validate, recognise, render. Never raises."""
+    path = str(args.get("file") or args.get("path") or "").strip()
+    if not path:
+        return "ocr_document needs `file`: the absolute path of the image or document to read."
+
+    asked = str(args.get("purpose") or "").strip().lower()
+    if asked in {"layout", "rich", "rich_layout_recognition"}:
+        chosen = OCR_LAYOUT
+    elif asked in {"", "text", "text_recognition"}:
+        chosen = purpose
+    else:
+        return (f"ocr_document: unknown purpose {asked!r} - use 'text' (default) or 'layout'.")
+    if chosen not in OCR_PURPOSES:
+        chosen = OCR_TEXT
+
+    try:
+        result = ocr(path, purpose=chosen, timeout=clamp_ocr_timeout(timeout))
+    except WebToolsError as exc:
+        return f"ocr_document failed: {exc}"
+    except Exception as exc:                        # never break the agent loop
+        logger.debug("ocr_document unexpected failure: %s", exc)
+        return f"ocr_document failed: {type(exc).__name__}: {exc}"
+
+    inline, full = render_ocr(result)
+    source = os.path.basename(str(result.get("source") or path))
+    pages = int(result.get("page_count") or len(result.get("pages") or []))
+    header = f"OCR · {source} · {pages} page{'s' if pages != 1 else ''} · {result.get('purpose')}"
+    if chosen == OCR_LAYOUT:
+        header += " (layout: text carries <|ref|>/<|box|> tokens, boxes normalised 0-1000)"
+    if pages > OCR_MAX_PAGES:
+        header += f" [over the vendor's {OCR_MAX_PAGES}-page limit]"
+
+    if len(full) <= len(inline):
+        return f"{header}\n\n{full}".rstrip()
+
+    asked_path = str(args.get("output_path") or output_path or "").strip()
+    target = Path(asked_path).expanduser() if asked_path else _ocr_spill_path(result)
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(full + ("" if full.endswith("\n") else "\n"), encoding="utf-8")
+        note = f"[full text: {target} - {len(full)} characters; head inlined below]\n\n"
+    except OSError as exc:
+        note = f"[could not write the full text to {target}: {exc}]\n\n"
+    return f"{header}\n\n{note}{inline}".rstrip()
