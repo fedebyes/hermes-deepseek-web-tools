@@ -74,15 +74,13 @@ counters — so a run is auditable without reading the raw response.
 
 Transcription, not comprehension: the vendor recognises the file and returns the text it reads.
 No model summarises it, so the output is the document's own words — the right tool for a scan, a
-receipt, a form, a book page, in any language (including Italian, which a local `tesseract` install
-with only `eng`/`osd` cannot read). When a *question about* the document must be answered instead,
+receipt, a form, a book page, in any language. When a *question about* the document must be answered instead,
 use `web_research` with `files` — there the vendor parses the file into the model's context.
 
 | Param | Type | Notes |
 |---|---|---|
 | `file` | string, required | Absolute path of the **one** file to recognise: PDF, DOC/DOCX, PPT/PPTX, PNG, JPEG, WebP, GIF, BMP, TIFF. Up to 100 MiB and 1,000 pages; the format is detected from the bytes, the extension only sets the multipart `Content-Type`. Refused before anything is sent: relative paths, non-regular or empty files, unsupported extensions, and every path that resolves into a credential store — same guard as `files` above, and here a refusal is an error rather than a silent skip, because an OCR of nothing is worse than none. |
 | `purpose` | string | `text` (default) = clean text per page, and Word/PowerPoint without images is extracted directly. `layout` = every page recognised with `<\|ref\|>label<\|/ref\|><\|box\|>[[x1,y1,x2,y2]]<\|/box\|>` tokens, boxes normalised 0-1000, for locating text or cropping figures. |
-| `output_path` | string | Where the full text goes when the recognition is too long to inline (18,000 characters). Defaults to a derived name under `~/.local/state/hermes/ocr/`. |
 
 Result: a header (`OCR · file · N pages · purpose`), then the text — with a `--- page N ---` line per
 page when there is more than one, and a `truncated by the vendor` note when a page hit the vendor's

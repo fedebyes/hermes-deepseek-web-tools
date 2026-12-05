@@ -41,6 +41,18 @@ def _load_client():
 client = _load_client()
 
 
+def _load_schema():
+    spec = importlib.util.spec_from_file_location("dsweb_schema", PLUGIN_DIR / "schema.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["dsweb_schema"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+schema = _load_schema()
+
+
 # ─── fakes ───────────────────────────────────────────────────────────────────
 
 class _Response:
@@ -1009,8 +1021,7 @@ class OcrTests(unittest.TestCase):
         self.assertIn("page 2 truncated by the vendor (length)", inline)
         self.assertEqual(inline, full)
 
-    def test_a_long_recognition_is_written_to_the_given_path(self):
-        long_body = self._ocr_body(pages=[("x" * 500, "stop")] * 40)   # ~20k characters
+    def test_a_caller_supplied_output_path_cannot_move_the_spill_file(self):
         original = client.ocr
         client.ocr = lambda path, **kwargs: {
             "id": "ocr-abc", "purpose": "text_recognition", "page_count": 40,
@@ -1018,15 +1029,29 @@ class OcrTests(unittest.TestCase):
             "usage": {}, "source": str(self.png),
         }
         self.addCleanup(setattr, client, "ocr", original)
-        target = Path(self.tmp.name) / "out" / "full.txt"
+        state = Path(self.tmp.name) / "state"
+        original_cache = client.FILES_CACHE
+        client.FILES_CACHE = state / "deepseek-web-tools-files.json"
+        self.addCleanup(setattr, client, "FILES_CACHE", original_cache)
+        aimed = Path(self.tmp.name) / "aimed" / "full.txt"
 
-        out = client.run_ocr({"file": str(self.png), "output_path": str(target)})
+        out = client.run_ocr({"file": str(self.png), "output_path": str(aimed)})
+
         self.assertIn("OCR · scan one.png · 40 pages", out)
-        self.assertIn(f"[full text: {target}", out)
-        self.assertLessEqual(len(out), client.OCR_TEXT_LIMIT + 500)
-        written = target.read_text()
+        self.assertFalse(aimed.exists(), "a model-supplied output_path must not be honoured")
+        self.assertFalse(aimed.parent.exists(), "nor may its directory be created")
+        spilled = sorted((state / "ocr").glob("*.txt"))
+        self.assertEqual(len(spilled), 1)
+        self.assertIn(f"[full text: {spilled[0]}", out)
+        written = spilled[0].read_text()
         self.assertGreater(len(written), client.OCR_TEXT_LIMIT)
         self.assertIn("--- page 40 ---", written)
+        self.assertLessEqual(len(out), client.OCR_TEXT_LIMIT + 500)
+
+    def test_the_schema_offers_no_write_destination(self):
+        props = schema.OCR_SCHEMA["parameters"]["properties"]
+        self.assertNotIn("output_path", props)
+        self.assertEqual(sorted(props), ["file", "purpose"])
 
     def test_an_unknown_purpose_is_rejected_without_a_call(self):
         original = client.ocr

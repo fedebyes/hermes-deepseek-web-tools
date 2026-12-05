@@ -82,8 +82,7 @@ OCR_SCHEMA = _schema(
     "Recognise the text in one local file with DeepSeek's OCR endpoint and return it page by "
     "page - PDF, Word (DOC/DOCX), PowerPoint (PPT/PPTX) or an image (PNG, JPEG, WebP, GIF, BMP, "
     "TIFF). This is transcription, not comprehension: no model reads the result, so it is the "
-    "right tool for a scan, a receipt, a form, a book page, in any language - including Italian, "
-    "which the local tesseract install cannot read (only eng/osd are installed there). Use "
+    "right tool for a scan, a receipt, a form, a book page, in any language. Use "
     "web_research with files=[...] instead when a question about the document must be answered. "
     "purpose='text' (default) returns clean text; purpose='layout' returns every page with "
     "<|ref|>label<|/ref|><|box|>[[x1,y1,x2,y2]]<|/box|> tokens, boxes normalised 0-1000, for "
@@ -101,12 +100,6 @@ OCR_SCHEMA = _schema(
             "enum": ["text", "layout"],
             "description": "'text' (default) - clean text per page. 'layout' - page-by-page "
                            "output with reference and bounding-box tokens.",
-        },
-        "output_path": {
-            "type": "string",
-            "description": "Optional absolute path where the full text is written when the "
-                           "recognition is too long to inline. Defaults to a file under "
-                           "~/.local/state/hermes/ocr/.",
         },
     },
     required=["file"],
