@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.1.1
+
+- **`ocr_document` no longer accepts `output_path`.** The parameter was a model-settable
+  destination for the full-text spill file, which made an arbitrary local write reachable from a
+  document the model chose: text the vendor returned could be written to any path the model named
+  (a shell rc file, a git hook, a config file). The spill file now always lands at the derived
+  path under `~/.local/state/hermes/ocr/`; nothing in the tool arguments can move it. A caller that
+  still passes `output_path` gets the derived path, silently — there is nothing to honour.
+- The `ocr_document` description no longer mentions the author's local tesseract install.
+
 ## 1.1.0
 
 - **New tool: `ocr_document`.** DeepSeek's OCR endpoint (`POST /v1/tools/ocr`) exposed as a second

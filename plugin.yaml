@@ -1,5 +1,5 @@
 name: deepseek-web-tools
-version: "1.1.0"
+version: "1.1.1"
 manifest_version: 2
 description: "DeepSeek's server-side tools as two Hermes tools. web_research answers a question from the live web with structured citations in a single call, and can carry local documents (PDF/Office/image, as `files`) for the question to be asked over; thinking is opt-in (the server default bills up to ~20 searches) and page text never comes back - use web_extract for content. ocr_document transcribes one local PDF/Word/PowerPoint/image through DeepSeek's OCR endpoint, page by page, with optional bounding boxes; billed per page, not per token."
 author: Fedebyes

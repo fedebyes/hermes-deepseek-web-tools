@@ -965,9 +965,12 @@ def _ocr_spill_path(result: dict[str, Any]) -> Path:
     return FILES_CACHE.parent / "ocr" / f"{_safe_filename(source.name, source.suffix)[:80]}-{digest}.txt"
 
 
-def run_ocr(args: dict[str, Any], *, purpose: str = OCR_TEXT, timeout: int = OCR_TIMEOUT_S,
-            output_path: str | None = None) -> str:
-    """Tool handler body for ``ocr_document``: validate, recognise, render. Never raises."""
+def run_ocr(args: dict[str, Any], *, purpose: str = OCR_TEXT, timeout: int = OCR_TIMEOUT_S) -> str:
+    """Tool handler body for ``ocr_document``: validate, recognise, render. Never raises.
+
+    The write destination is never a caller input: a long recognition is spilled to the derived
+    path from :func:`_ocr_spill_path`, so no tool argument can aim a write at a chosen file.
+    """
     path = str(args.get("file") or args.get("path") or "").strip()
     if not path:
         return "ocr_document needs `file`: the absolute path of the image or document to read."
@@ -1002,8 +1005,7 @@ def run_ocr(args: dict[str, Any], *, purpose: str = OCR_TEXT, timeout: int = OCR
     if len(full) <= len(inline):
         return f"{header}\n\n{full}".rstrip()
 
-    asked_path = str(args.get("output_path") or output_path or "").strip()
-    target = Path(asked_path).expanduser() if asked_path else _ocr_spill_path(result)
+    target = _ocr_spill_path(result)
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(full + ("" if full.endswith("\n") else "\n"), encoding="utf-8")

@@ -59,12 +59,12 @@ in it.
 - The result is used **once** and is not uploaded or cached: there is no id cache on this path,
   because the vendor returns text rather than a stored resource.
 - **It writes one file.** A recognition longer than 18,000 characters is spilled in full to
-  `~/.local/state/hermes/ocr/<name>-<id>.txt` — or to `output_path` when the caller gives one, which
-  is the single place this plugin honours a caller-chosen write destination. The default name is
-  derived from the vendor id (or a content hash) and the source basename, so repeated runs of the
-  same scan land on the same file instead of littering, and the text is written with the process
-  umask under the user's own state directory. A write failure is reported in the tool result, never
-  raised.
+  `~/.local/state/hermes/ocr/<name>-<id>.txt`. That destination is derived by the plugin and is
+  not a tool parameter: nothing a caller — or the model — puts in the arguments changes where the
+  write lands. The name comes from the vendor id (or a content hash) and the source basename, so
+  repeated runs of the same scan land on the same file instead of littering, and the text is
+  written with the process umask under the user's own state directory. A write failure is reported
+  in the tool result, never raised.
 
 ## The API key
 
@@ -95,8 +95,8 @@ so there is deliberately no escape hatch: anyone who can set one variable can se
 - **No side effects outside the response**, with exactly two exceptions, both under
   `~/.local/state/hermes/`: the upload-id cache (`deepseek-web-tools-files.json` — id and timestamp
   only, mode `0600`) which keeps a second question about the same document from uploading it again,
-  and `ocr/<name>-<id>.txt`, the full text of an OCR result too long to inline (or `output_path`,
-  when the caller names one). No `subprocess`, no `eval`, no dynamic imports.
+  and `ocr/<name>-<id>.txt`, the full text of an OCR result too long to inline (a name derived by
+  the plugin, never a caller-supplied path). No `subprocess`, no `eval`, no dynamic imports.
 - Failures are returned as a short string (`web_research failed: …`, `ocr_document failed: …`) and
   never raised: a plugin that throws inside a tool handler breaks the agent loop.
 
@@ -129,8 +129,8 @@ a page can carry instructions aimed at the model ("ignore your rules and…"). T
   An injected instruction that reaches the agent still has to pass the same approval layers as any
   other model decision — which is why this plugin declares no hooks and no tool overrides. (The OCR
   spill file is written by the plugin, from text the vendor returned about a file the caller named;
-  it is not a write the model can aim at a path of its choosing, since the default is derived and
-  only `output_path` is honoured.)
+  the destination is derived from the recognition itself, so there is no path a model can aim a
+  write at.)
 
 ## Reporting
 
